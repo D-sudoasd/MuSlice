@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import tkinter as tk
@@ -247,8 +246,8 @@ def validate_symbol(sym: str) -> None:
         return
     try:
         _ = xraydb.atomic_number(sym)
-    except Exception:
-        raise ValueError(f"Unknown element symbol: '{sym}'")
+    except Exception as exc:
+        raise ValueError(f"Unknown element symbol: '{sym}'") from exc
 
 
 def norm_mass_fractions_from_percent(pairs):
@@ -606,7 +605,7 @@ class CompositionTable(ttk.Frame):
         if total <= 0:
             messagebox.showerror(APP_TITLE, "Total fraction must be > 0.")
             return
-        for (el, frac), (_, v) in zip(self.rows, pairs):
+        for (_el, frac), (_, v) in zip(self.rows, pairs, strict=False):
             frac.delete(0, tk.END)
             frac.insert(0, f"{v/total*100:.6g}")
 
@@ -700,7 +699,7 @@ class LayerTable(ttk.Frame):
         # header
         hdr = ttk.Frame(self)
         hdr.grid(row=0, column=0, sticky="ew")
-        for c,w in enumerate([5, 20, 10, 10, 18, 12, 3]):
+        for c, _w in enumerate([5, 20, 10, 10, 18, 12, 3]):
             hdr.columnconfigure(c, weight=0 if c!=1 else 1)
 
         ttk.Label(hdr, text="Use").grid(row=0, column=0, sticky="w")

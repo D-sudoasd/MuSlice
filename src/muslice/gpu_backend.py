@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import math
 import os
+import threading
 from typing import Any
 import warnings
 
@@ -32,6 +33,10 @@ _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("muslice_device_override",
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
 _AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
+_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_OPENCL_CACHE_MAX = 8
+_OPENCL_CACHE_LOCK = threading.RLock()
+_CUPY_LOCK = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -145,10 +150,7 @@ def select_opencl_device(
         try:
             devs = plat.get_devices(device_type=gpu_type) if gpu_type is not None else plat.get_devices()
         except Exception:
-            try:
-                devs = plat.get_devices()
-            except Exception:
-                continue
+            continue
         for d_idx, dev in enumerate(devs):
             fp64 = _device_supports_fp64(dev)
             if require_fp64 and not fp64:
@@ -243,7 +245,7 @@ def estimate_vram_batch_size(
 # OpenCL C float64 kernel for dense 2D (energy, thickness) Beer-Lambert maps
 # ---------------------------------------------------------------------------
 
-_OPENCL_CACHE: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
+_OPENCL_CACHE: dict[tuple[int, int], tuple[Any, Any, Any, threading.RLock]] = {}
 
 _OPENCL_MUSLICE_SRC = r"""
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -282,41 +284,73 @@ _CUPY_MAP_KERNEL: Any = None
 
 def _get_cupy_map_kernel() -> Any:
     global _CUPY_MAP_KERNEL
-    if _CUPY_MAP_KERNEL is not None:
+    with _CUPY_LOCK:
+        if _CUPY_MAP_KERNEL is not None:
+            return _CUPY_MAP_KERNEL
+        import cupy as cp
+
+        _CUPY_MAP_KERNEL = cp.ElementwiseKernel(
+            "float64 mu_e, float64 emo_e, float64 t_mm, float64 tilt_factor",
+            "float64 tr_s, float64 tr_tot, float64 fom",
+            """
+            const double s = exp(-mu_e * t_mm);
+            const double tot = s * emo_e;
+            tr_s = s;
+            tr_tot = tot;
+            fom = (t_mm * tilt_factor) * tot;
+            """,
+            "muslice_beer_lambert_2d_f64",
+        )
         return _CUPY_MAP_KERNEL
-    import cupy as cp
-
-    _CUPY_MAP_KERNEL = cp.ElementwiseKernel(
-        "float64 mu_e, float64 emo_e, float64 t_mm, float64 tilt_factor",
-        "float64 tr_s, float64 tr_tot, float64 fom",
-        """
-        const double s = exp(-mu_e * t_mm);
-        const double tot = s * emo_e;
-        tr_s = s;
-        tr_tot = tot;
-        fom = (t_mm * tilt_factor) * tot;
-        """,
-        "muslice_beer_lambert_2d_f64",
-    )
-    return _CUPY_MAP_KERNEL
 
 
-def _get_opencl_muslice_kernel(plat_idx: int, dev_idx: int) -> tuple[Any, Any, Any]:
+def _get_opencl_muslice_kernel(plat_idx: int, dev_idx: int) -> tuple[Any, Any, Any, threading.RLock]:
     key = (plat_idx, dev_idx)
-    if key in _OPENCL_CACHE:
-        return _OPENCL_CACHE[key]
-    import pyopencl as cl
+    with _OPENCL_CACHE_LOCK:
+        cached = _OPENCL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        import pyopencl as cl
 
-    plat = cl.get_platforms()[plat_idx]
-    dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
-    ctx = cl.Context([dev])
-    queue = cl.CommandQueue(ctx)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        prg = cl.Program(ctx, _OPENCL_MUSLICE_SRC).build()
-        kern = cl.Kernel(prg, "beer_lambert_map_2d_f64")
-    _OPENCL_CACHE[key] = (ctx, queue, kern)
-    return ctx, queue, kern
+        plat = cl.get_platforms()[plat_idx]
+        dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
+        ctx = cl.Context([dev])
+        queue = cl.CommandQueue(ctx)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            prg = cl.Program(ctx, _OPENCL_MUSLICE_SRC).build()
+            kern = cl.Kernel(prg, "beer_lambert_map_2d_f64")
+        if len(_OPENCL_CACHE) >= _OPENCL_CACHE_MAX:
+            _OPENCL_CACHE.pop(next(iter(_OPENCL_CACHE)))
+        entry = (ctx, queue, kern, threading.RLock())
+        _OPENCL_CACHE[key] = entry
+        return entry
+
+
+def _normalize_w_mass(w_mass: Mapping[str, float], label: str = "w_mass") -> tuple[list[str], np.ndarray]:
+    if not w_mass:
+        raise ValueError(f"{label} must be a non-empty mapping.")
+    syms = list(w_mass.keys())
+    raw = np.array([float(w_mass[s]) for s in syms], dtype=np.float64)
+    if np.any(~np.isfinite(raw)) or np.any(raw < 0.0):
+        raise ValueError(f"{label} values must be finite and non-negative.")
+    total_w = float(np.sum(raw))
+    if not math.isfinite(total_w) or total_w <= 0.0:
+        raise ValueError(f"{label} sum must be positive.")
+    return syms, raw / total_w
+
+
+def _validate_target_and_tilt(target_transmission: float, incident_angle_deg: float) -> tuple[float, float]:
+    t_val = float(target_transmission)
+    if not math.isfinite(t_val) or not (0.0 < t_val < 1.0):
+        raise ValueError("target_transmission must be strictly between 0 and 1.")
+    ang_val = float(incident_angle_deg)
+    if not math.isfinite(ang_val):
+        raise ValueError("incident_angle_deg must be finite.")
+    cos_tilt = math.cos(math.radians(ang_val))
+    if cos_tilt <= 1e-12:
+        raise ValueError("incident_angle_deg too large (cos <= 0).")
+    return t_val, 1.0 / cos_tilt
 
 
 def mu_over_rho_elements_grid_cm2_g(
@@ -374,70 +408,79 @@ def evaluate_transmission_map_gpu(
       (``NaN`` if non-sample layers already exceed the target budget when ``target_scope_total=True``)
     - ``fom_optimal_thickness_mm``: ``(N_E,)`` ``1 / mu_eff(E)`` maximizing transmission diffraction SNR
     """
-    e_arr = np.asarray(energies_keV, dtype=np.float64)
-    t_arr = np.asarray(thicknesses_mm, dtype=np.float64)
+    e_arr = np.ascontiguousarray(energies_keV, dtype=np.float64)
+    t_arr = np.ascontiguousarray(thicknesses_mm, dtype=np.float64)
     if e_arr.ndim != 1 or e_arr.size == 0 or np.any(~np.isfinite(e_arr)) or np.any(e_arr <= 0.0):
         raise ValueError("energies_keV must be a 1D positive finite array.")
     if t_arr.ndim != 1 or t_arr.size == 0 or np.any(~np.isfinite(t_arr)) or np.any(t_arr < 0.0):
         raise ValueError("thicknesses_mm must be a 1D non-negative finite array.")
-    if not (0.0 < float(target_transmission) < 1.0):
-        raise ValueError("target_transmission must be strictly between 0 and 1.")
-
-    cos_tilt = math.cos(math.radians(float(incident_angle_deg)))
-    if cos_tilt <= 0.0:
-        raise ValueError("incident_angle_deg too large (cos <= 0).")
-    tilt_factor = 1.0 / cos_tilt
+    target_tr, tilt_factor = _validate_target_and_tilt(target_transmission, incident_angle_deg)
 
     n_e = e_arr.size
     n_t = t_arr.size
 
     if mu_per_mm_override is not None:
-        mu_mm = np.asarray(mu_per_mm_override, dtype=np.float64)
+        mu_mm = np.ascontiguousarray(mu_per_mm_override, dtype=np.float64)
         if mu_mm.shape != (n_e,) or np.any(~np.isfinite(mu_mm)) or np.any(mu_mm <= 0.0):
             raise ValueError("mu_per_mm_override must be positive finite array matching energies_keV.")
         mu_over_rho = np.full(n_e, np.nan, dtype=np.float64)
     else:
-        if not w_mass or density_g_cm3 is None or float(density_g_cm3) <= 0.0:
+        if not w_mass or density_g_cm3 is None:
             raise ValueError("Provide (w_mass and positive density_g_cm3) or mu_per_mm_override.")
-        total_w = sum(float(v) for v in w_mass.values())
-        if total_w <= 0.0:
-            raise ValueError("w_mass sum must be positive.")
-        syms = list(w_mass.keys())
-        weights = np.array([float(w_mass[s]) / total_w for s in syms], dtype=np.float64)
+        rho_val = float(density_g_cm3)
+        if not math.isfinite(rho_val) or rho_val <= 0.0:
+            raise ValueError("Provide (w_mass and positive density_g_cm3) or mu_per_mm_override.")
+        syms, weights = _normalize_w_mass(w_mass, label="w_mass")
         elem_table = mu_over_rho_elements_grid_cm2_g(syms, e_arr, kind=kind, source=source)
         mu_over_rho = weights @ elem_table
-        mu_mm = mu_over_rho * float(density_g_cm3) * CM_PER_MM
+        mu_mm = mu_over_rho * rho_val * CM_PER_MM
 
-    mu_eff = mu_mm * tilt_factor
+    mu_eff = np.ascontiguousarray(mu_mm * tilt_factor, dtype=np.float64)
 
     mut_other = np.zeros(n_e, dtype=np.float64)
     if stack_layers:
-        for layer in stack_layers:
-            l_t = float(layer.get("thickness_mm", layer.get("t_mm", 0.0)) or 0.0)
-            l_rho = float(layer.get("density_g_cm3", layer.get("rho", 0.0)) or 0.0)
-            if l_t <= 0.0 or l_rho <= 0.0:
+        for idx_l, layer in enumerate(stack_layers):
+            raw_t = layer.get("thickness_mm", layer.get("t_mm", 0.0))
+            l_t = 0.0 if raw_t is None else float(raw_t)
+            if not math.isfinite(l_t) or l_t < 0.0:
+                raise ValueError(f"stack layer {idx_l} thickness_mm must be finite and non-negative.")
+            if l_t == 0.0:
                 continue
             if "mu_per_mm" in layer and layer["mu_per_mm"] is not None:
-                mut_other += np.asarray(layer["mu_per_mm"], dtype=np.float64) * l_t
-            elif "w_mass" in layer and layer["w_mass"]:
-                lw = layer["w_mass"]
-                lsyms = list(lw.keys())
-                lsum = sum(float(v) for v in lw.values())
-                lweights = np.array([float(lw[s]) / lsum for s in lsyms], dtype=np.float64)
+                l_mu = np.asarray(layer["mu_per_mm"], dtype=np.float64)
+                if l_mu.ndim == 0:
+                    l_mu_val = float(l_mu)
+                    if not math.isfinite(l_mu_val) or l_mu_val < 0.0:
+                        raise ValueError(f"stack layer {idx_l} mu_per_mm must be finite and non-negative.")
+                    mut_other += l_mu_val * l_t
+                else:
+                    if l_mu.shape != (n_e,) or np.any(~np.isfinite(l_mu)) or np.any(l_mu < 0.0):
+                        raise ValueError(f"stack layer {idx_l} mu_per_mm must be finite non-negative matching energies_keV.")
+                    mut_other += l_mu * l_t
+            elif "w_mass" in layer and layer["w_mass"] is not None:
+                raw_rho = layer.get("density_g_cm3", layer.get("rho", 0.0))
+                l_rho = 0.0 if raw_rho is None else float(raw_rho)
+                if not math.isfinite(l_rho) or l_rho < 0.0:
+                    raise ValueError(f"stack layer {idx_l} density_g_cm3 must be finite and non-negative.")
+                if l_rho == 0.0:
+                    continue
+                lsyms, lweights = _normalize_w_mass(layer["w_mass"], label=f"stack layer {idx_l} w_mass")
                 ltab = mu_over_rho_elements_grid_cm2_g(lsyms, e_arr, kind=kind, source=source)
                 mut_other += (lweights @ ltab) * l_rho * CM_PER_MM * l_t
 
+    pref = resolve_device_preference(device)
     info = get_gpu_backend(device, require_fp64=True)
+    use_gpu = info.backend != "cpu" and (n_e * n_t >= 2048 or pref in {"cupy", "opencl"})
     bytes_per_e = max(256, n_t * 8 * 4)
     e_chunk = estimate_vram_batch_size(bytes_per_e, device=device, min_batch=16, max_batch=32768)
-    exp_neg_mo = np.exp(-mut_other)
+    exp_neg_mo = np.ascontiguousarray(np.exp(-mut_other), dtype=np.float64)
 
     tr_sample = np.empty((n_e, n_t), dtype=np.float64)
     tr_total = np.empty((n_e, n_t), dtype=np.float64)
     fom_map = np.empty((n_e, n_t), dtype=np.float64)
     done_gpu = False
 
-    if info.backend == "cupy" and (n_e * n_t >= 2048):
+    if use_gpu and info.backend == "cupy":
         try:
             import cupy as cp
 
@@ -465,57 +508,62 @@ def evaluate_transmission_map_gpu(
                         raise
                     cur_chunk = max(4, cur_chunk // 2)
             done_gpu = True
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             done_gpu = False
 
     if (
         (not done_gpu)
+        and use_gpu
         and info.backend == "opencl"
-        and (n_e * n_t >= 2048)
         and info.platform_index is not None
         and info.device_index is not None
     ):
         try:
             import pyopencl as cl
 
-            ctx, queue, kern = _get_opencl_muslice_kernel(info.platform_index, info.device_index)
+            ctx, queue, kern, dev_lock = _get_opencl_muslice_kernel(info.platform_index, info.device_index)
             mf = cl.mem_flags
-            d_t = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(t_arr))
-            for pos in range(0, n_e, e_chunk):
-                end = min(n_e, pos + e_chunk)
-                m = end - pos
-                ts_c = np.empty((m, n_t), dtype=np.float64)
-                tt_c = np.empty((m, n_t), dtype=np.float64)
-                fm_c = np.empty((m, n_t), dtype=np.float64)
-                d_mue = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(mu_eff[pos:end]))
-                d_emo = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(exp_neg_mo[pos:end]))
-                d_ts = cl.Buffer(ctx, mf.WRITE_ONLY, ts_c.nbytes)
-                d_tt = cl.Buffer(ctx, mf.WRITE_ONLY, tt_c.nbytes)
-                d_fm = cl.Buffer(ctx, mf.WRITE_ONLY, fm_c.nbytes)
-                tot = m * n_t
-                block = 128
-                gsize = ((tot + block - 1) // block) * block
-                kern(
-                    queue,
-                    (gsize,),
-                    (block,),
-                    d_mue,
-                    d_emo,
-                    d_t,
-                    np.float64(tilt_factor),
-                    np.int32(m),
-                    np.int32(n_t),
-                    d_ts,
-                    d_tt,
-                    d_fm,
-                )
-                cl.enqueue_copy(queue, ts_c, d_ts)
-                cl.enqueue_copy(queue, tt_c, d_tt)
-                cl.enqueue_copy(queue, fm_c, d_fm).wait()
-                tr_sample[pos:end] = ts_c
-                tr_total[pos:end] = tt_c
-                fom_map[pos:end] = fm_c
+            with dev_lock:
+                d_t = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=t_arr)
+                for pos in range(0, n_e, e_chunk):
+                    end = min(n_e, pos + e_chunk)
+                    m = end - pos
+                    ts_c = np.empty((m, n_t), dtype=np.float64)
+                    tt_c = np.empty((m, n_t), dtype=np.float64)
+                    fm_c = np.empty((m, n_t), dtype=np.float64)
+                    d_mue = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(mu_eff[pos:end]))
+                    d_emo = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(exp_neg_mo[pos:end]))
+                    d_ts = cl.Buffer(ctx, mf.WRITE_ONLY, ts_c.nbytes)
+                    d_tt = cl.Buffer(ctx, mf.WRITE_ONLY, tt_c.nbytes)
+                    d_fm = cl.Buffer(ctx, mf.WRITE_ONLY, fm_c.nbytes)
+                    tot = m * n_t
+                    block = 128
+                    gsize = ((tot + block - 1) // block) * block
+                    kern(
+                        queue,
+                        (gsize,),
+                        (block,),
+                        d_mue,
+                        d_emo,
+                        d_t,
+                        np.float64(tilt_factor),
+                        np.int32(m),
+                        np.int32(n_t),
+                        d_ts,
+                        d_tt,
+                        d_fm,
+                    )
+                    cl.enqueue_copy(queue, ts_c, d_ts)
+                    cl.enqueue_copy(queue, tt_c, d_tt)
+                    cl.enqueue_copy(queue, fm_c, d_fm).wait()
+                    tr_sample[pos:end] = ts_c
+                    tr_total[pos:end] = tt_c
+                    fom_map[pos:end] = fm_c
             done_gpu = True
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             done_gpu = False
 
@@ -525,7 +573,8 @@ def evaluate_transmission_map_gpu(
         tr_total = np.exp(-(mut_s + mut_other[:, None]))
         fom_map = (t_arr[None, :] * tilt_factor) * tr_total
 
-    target_mut_val = -math.log(float(target_transmission))
+    used_info = info if done_gpu else GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
+    target_mut_val = -math.log(target_tr)
     if target_scope_total:
         needed = target_mut_val - mut_other
         opt_t = np.where(needed > 0.0, needed / mu_eff, np.nan)
@@ -545,8 +594,8 @@ def evaluate_transmission_map_gpu(
         "scattering_fom": fom_map,
         "optimal_thickness_mm": opt_t,
         "fom_optimal_thickness_mm": fom_opt_t,
-        "backend": info.backend,
-        "device_name": info.device_name,
+        "backend": used_info.backend,
+        "device_name": used_info.device_name,
     }
 
 
@@ -564,33 +613,29 @@ def evaluate_composition_thickness_sweep_gpu(
     """Batched GPU optimal thickness & linear attenuation sweep across ``M`` alloy compositions x ``N_E`` energies."""
     if not compositions_w_mass:
         raise ValueError("compositions_w_mass must be non-empty.")
-    rhos = np.asarray(densities_g_cm3, dtype=np.float64)
+    rhos = np.ascontiguousarray(densities_g_cm3, dtype=np.float64)
     if rhos.shape != (len(compositions_w_mass),) or np.any(~np.isfinite(rhos)) or np.any(rhos <= 0.0):
         raise ValueError("densities_g_cm3 must be positive finite array matching compositions_w_mass.")
-    e_arr = np.asarray(energies_keV, dtype=np.float64)
-    if not (0.0 < float(target_transmission) < 1.0):
-        raise ValueError("target_transmission must be strictly between 0 and 1.")
-    cos_tilt = math.cos(math.radians(float(incident_angle_deg)))
-    if cos_tilt <= 0.0:
-        raise ValueError("incident_angle_deg too large.")
-    tilt_factor = 1.0 / cos_tilt
+    e_arr = np.ascontiguousarray(energies_keV, dtype=np.float64)
+    if e_arr.ndim != 1 or e_arr.size == 0 or np.any(~np.isfinite(e_arr)) or np.any(e_arr <= 0.0):
+        raise ValueError("energies_keV must be a 1D positive finite array.")
+    target_tr, tilt_factor = _validate_target_and_tilt(target_transmission, incident_angle_deg)
 
-    all_syms = sorted({sym for comp in compositions_w_mass for sym in comp.keys()})
+    normed_comps = [_normalize_w_mass(comp, label=f"composition {m}") for m, comp in enumerate(compositions_w_mass)]
+    all_syms = sorted({sym for syms, _ in normed_comps for sym in syms})
     sym_idx = {s: i for i, s in enumerate(all_syms)}
     M = len(compositions_w_mass)
     W = np.zeros((M, len(all_syms)), dtype=np.float64)
-    for m, comp in enumerate(compositions_w_mass):
-        tot = sum(float(v) for v in comp.values())
-        if tot <= 0.0:
-            raise ValueError(f"composition {m} sum must be positive.")
-        for s, v in comp.items():
-            W[m, sym_idx[s]] = float(v) / tot
+    for m, (syms, weights) in enumerate(normed_comps):
+        for s, w in zip(syms, weights, strict=True):
+            W[m, sym_idx[s]] = float(w)
 
     elem_tab = mu_over_rho_elements_grid_cm2_g(all_syms, e_arr, kind=kind, source=source)  # (S, N_E)
+    pref = resolve_device_preference(device)
     info = get_gpu_backend(device, require_fp64=True)
-    target_mut = -math.log(float(target_transmission))
+    target_mut = -math.log(target_tr)
 
-    if info.backend == "cupy" and (M * e_arr.size >= 1024):
+    if info.backend == "cupy" and (M * e_arr.size >= 1024 or pref == "cupy"):
         try:
             import cupy as cp
 
@@ -607,15 +652,18 @@ def evaluate_composition_thickness_sweep_gpu(
                 "backend": info.backend,
                 "device_name": info.device_name,
             }
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
     mu_rho_np = W @ elem_tab
     mu_eff_np = mu_rho_np * rhos[:, None] * (CM_PER_MM * tilt_factor)
+    cpu_info = GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
     return {
         "mu_over_rho_cm2_g": mu_rho_np,
         "mu_eff_per_mm": mu_eff_np,
         "optimal_thickness_mm": target_mut / mu_eff_np,
-        "backend": info.backend,
-        "device_name": info.device_name,
+        "backend": cpu_info.backend,
+        "device_name": cpu_info.device_name,
     }
