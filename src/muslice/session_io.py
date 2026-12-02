@@ -6,9 +6,9 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-from muslice import __app_name__, __version__
+from muslice import __version__
 
 SESSION_SCHEMA = 1
 
