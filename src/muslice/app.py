@@ -28,6 +28,11 @@ from tkinter import ttk, messagebox, filedialog
 
 from muslice import __app_name__, __tagline__, __version__
 from muslice.config_manager import ConfigManager
+from muslice.gpu_backend import (
+    device_context,
+    evaluate_transmission_map_gpu,
+    get_gpu_backend,
+)
 from muslice.help_panel import HelpPanel
 from muslice.presets import alloy_by_id, alloy_choices, stack_by_id, stack_choices
 from muslice.session_io import (
@@ -373,6 +378,36 @@ def thickness_for_transmission(mu_per_mm: float, transmission: float) -> float:
     if not (0 < transmission < 1):
         raise ValueError("Transmission must be between 0 and 1.")
     return -math.log(transmission) / mu_per_mm
+
+
+def transmission_map_2d(
+    energies_keV,
+    thicknesses_mm,
+    w_mass,
+    density_g_cm3: float,
+    *,
+    incident_angle_deg: float = 0.0,
+    kind: str = "total",
+    source: str = "elam",
+    stack_layers=None,
+    target_transmission: float = 0.5,
+    target_scope_total: bool = False,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate 2D ``(energy, thickness)`` Beer-Lambert transmission & optimal thickness map on GPU."""
+    return evaluate_transmission_map_gpu(
+        energies_keV,
+        thicknesses_mm,
+        w_mass=w_mass,
+        density_g_cm3=density_g_cm3,
+        incident_angle_deg=incident_angle_deg,
+        kind=kind,
+        source=source,
+        stack_layers=stack_layers,
+        target_transmission=target_transmission,
+        target_scope_total=target_scope_total,
+        device=device,
+    )
 
 
 def absorption_edge_notes(
@@ -2710,8 +2745,50 @@ class App(tk.Tk):
         messagebox.showinfo(APP_TITLE, "Summary copied to clipboard.")
 
 
-def main():
+def main(argv: Optional[List[str]] = None):
+    import argparse
+    import sys
+
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    if raw_args:
+        parser = argparse.ArgumentParser(prog="muslice", description=APP_TITLE)
+        parser.add_argument(
+            "--device",
+            default=None,
+            choices=["auto", "gpu", "cpu", "cupy", "opencl"],
+            help="Compute backend preference (default: auto -> discrete RTX GPU with CPU fallback).",
+        )
+        parser.add_argument(
+            "--no-gpu",
+            action="store_true",
+            help="Disable GPU acceleration and force float64 CPU execution.",
+        )
+        parser.add_argument(
+            "--check-backend",
+            action="store_true",
+            help="Print resolved GPU/CPU compute backend JSON and exit (headless).",
+        )
+        args = parser.parse_args(raw_args)
+        selected = "cpu" if args.no_gpu else args.device
+        with device_context(selected):
+            if args.check_backend:
+                import json
+
+                info = get_gpu_backend()
+                print(
+                    json.dumps(
+                        {
+                            "backend": info.backend,
+                            "device_name": info.device_name,
+                            "supports_fp64": info.supports_fp64,
+                        }
+                    )
+                )
+                return 0
+            App().mainloop()
+            return 0
     App().mainloop()
+    return 0
 
 
 if __name__ == "__main__":
