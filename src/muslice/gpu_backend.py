@@ -32,11 +32,42 @@ CM_PER_MM = 0.1
 _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("muslice_device_override", default=None)
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
-_AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
-_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_AUTO_TOKENS = frozenset({"1", "true", "yes", "on", "auto", "gpu"})
+_CUPY_TOKENS = frozenset({"cuda", "cupy"})
+_OPENCL_TOKENS = frozenset({"opencl", "cl"})
 _OPENCL_CACHE_MAX = 8
 _OPENCL_CACHE_LOCK = threading.RLock()
 _CUPY_LOCK = threading.RLock()
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    cls_name = type(exc).__name__.lower()
+    mod_name = type(exc).__module__.lower()
+    msg = str(exc).lower()
+    if "outofmemory" in cls_name or "out_of_memory" in cls_name:
+        return True
+    if "cupy" in mod_name and (
+        "out of memory" in msg or "memoryallocation" in cls_name or "cudaerroroutofmemory" in msg
+    ):
+        return True
+    if "pyopencl" in mod_name and (
+        "mem_object_allocation_failure" in msg
+        or "out_of_resources" in msg
+        or "out_of_host_memory" in msg
+    ):
+        return True
+    return False
+
+
+def _free_cupy_pool(cp_mod: Any) -> None:
+    get_pool = getattr(cp_mod, "get_default_memory_pool", None)
+    if callable(get_pool):
+        try:
+            get_pool().free_all_blocks()
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -57,6 +88,8 @@ class GPUBackendInfo:
 @contextmanager
 def device_context(device: str | None):
     """Temporarily override compute device selection (`auto`, `cpu`, `cupy`, `opencl`)."""
+    if device is not None:
+        resolve_device_preference(device)
     token = _DEVICE_OVERRIDE.set(device)
     try:
         yield
@@ -81,11 +114,13 @@ def resolve_device_preference(device: str | None = None) -> str:
         return "cpu"
     if token in _AUTO_TOKENS:
         return "auto"
-    if token in {"cuda", "cupy"}:
+    if token in _CUPY_TOKENS:
         return "cupy"
-    if token in {"opencl", "cl"}:
+    if token in _OPENCL_TOKENS:
         return "opencl"
-    return "auto"
+    raise ValueError(
+        f"Unsupported device preference {raw!r}; expected one of 'auto', 'cpu', 'cupy', or 'opencl'."
+    )
 
 
 def score_opencl_device(platform: Any, device: Any) -> tuple[int, int, int, int, int]:
@@ -133,6 +168,7 @@ def select_opencl_device(
     *,
     require_fp64: bool = True,
     platforms: list[Any] | None = None,
+    strict: bool = False,
 ) -> tuple[int, int, GPUBackendInfo] | None:
     if platforms is None:
         try:
@@ -140,7 +176,15 @@ def select_opencl_device(
 
             platforms = list(cl.get_platforms())
             gpu_type = cl.device_type.GPU
-        except Exception:
+        except Exception as exc:
+            if strict:
+                if isinstance(exc, RuntimeError):
+                    raise
+                raise RuntimeError(
+                    f"OpenCL backend requested explicitly, but initialization failed: {exc}"
+                ) from exc
+            if not isinstance(exc, ImportError):
+                warnings.warn(f"OpenCL probe failed ({exc}); falling back.", RuntimeWarning, stacklevel=2)
             return None
     else:
         gpu_type = None
@@ -179,11 +223,13 @@ def select_opencl_device(
     return best.platform_index, best.device_index, best
 
 
-def _probe_cupy() -> GPUBackendInfo | None:
+def _probe_cupy(*, strict: bool = False) -> GPUBackendInfo | None:
     try:
         import cupy as cp
 
         if cp.cuda.runtime.getDeviceCount() <= 0:
+            if strict:
+                raise RuntimeError("CuPy backend requested explicitly, but no CUDA device was found.")
             return None
         dev_id = int(cp.cuda.runtime.getDevice())
         props = cp.cuda.runtime.getDeviceProperties(dev_id)
@@ -203,7 +249,13 @@ def _probe_cupy() -> GPUBackendInfo | None:
             host_unified_memory=bool(props.get("integrated", 0)),
             supports_fp64=True,
         )
-    except Exception:
+    except Exception as exc:
+        if strict:
+            if isinstance(exc, RuntimeError):
+                raise
+            raise RuntimeError(f"CuPy backend requested explicitly, but initialization failed: {exc}") from exc
+        if not isinstance(exc, ImportError):
+            warnings.warn(f"CuPy probe failed ({exc}); falling back.", RuntimeWarning, stacklevel=2)
         return None
 
 
@@ -211,16 +263,23 @@ def get_gpu_backend(device: str | None = None, *, require_fp64: bool = True) -> 
     pref = resolve_device_preference(device)
     if pref == "cpu":
         return GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
-    if pref in {"auto", "cupy"}:
-        cu = _probe_cupy()
-        if cu is not None:
-            return cu
-        if pref == "cupy":
-            return GPUBackendInfo(backend="cpu", device_name="CPU fallback (CuPy unavailable)")
-    if pref in {"auto", "opencl"}:
-        cl_sel = select_opencl_device(require_fp64=require_fp64)
-        if cl_sel is not None:
-            return cl_sel[2]
+    if pref == "cupy":
+        cu = _probe_cupy(strict=True)
+        assert cu is not None
+        return cu
+    if pref == "opencl":
+        cl_sel = select_opencl_device(require_fp64=require_fp64, strict=True)
+        if cl_sel is None:
+            raise RuntimeError(
+                "OpenCL FP64 backend requested explicitly, but no suitable OpenCL GPU device was found."
+            )
+        return cl_sel[2]
+    cu = _probe_cupy(strict=False)
+    if cu is not None:
+        return cu
+    cl_sel = select_opencl_device(require_fp64=require_fp64, strict=False)
+    if cl_sel is not None:
+        return cl_sel[2]
     return GPUBackendInfo(backend="cpu", device_name="CPU fallback")
 
 
@@ -408,6 +467,7 @@ def evaluate_transmission_map_gpu(
       (``NaN`` if non-sample layers already exceed the target budget when ``target_scope_total=True``)
     - ``fom_optimal_thickness_mm``: ``(N_E,)`` ``1 / mu_eff(E)`` maximizing transmission diffraction SNR
     """
+    pref = resolve_device_preference(device)
     e_arr = np.ascontiguousarray(energies_keV, dtype=np.float64)
     t_arr = np.ascontiguousarray(thicknesses_mm, dtype=np.float64)
     if e_arr.ndim != 1 or e_arr.size == 0 or np.any(~np.isfinite(e_arr)) or np.any(e_arr <= 0.0):
@@ -468,11 +528,14 @@ def evaluate_transmission_map_gpu(
                 ltab = mu_over_rho_elements_grid_cm2_g(lsyms, e_arr, kind=kind, source=source)
                 mut_other += (lweights @ ltab) * l_rho * CM_PER_MM * l_t
 
-    pref = resolve_device_preference(device)
     info = get_gpu_backend(device, require_fp64=True)
     use_gpu = info.backend != "cpu" and (n_e * n_t >= 2048 or pref in {"cupy", "opencl"})
     bytes_per_e = max(256, n_t * 8 * 4)
-    e_chunk = estimate_vram_batch_size(bytes_per_e, device=device, min_batch=16, max_batch=32768)
+    e_chunk = (
+        estimate_vram_batch_size(bytes_per_e, device=device, min_batch=16, max_batch=32768)
+        if use_gpu
+        else n_e
+    )
     exp_neg_mo = np.ascontiguousarray(np.exp(-mut_other), dtype=np.float64)
 
     tr_sample = np.empty((n_e, n_t), dtype=np.float64)
@@ -481,13 +544,13 @@ def evaluate_transmission_map_gpu(
     done_gpu = False
 
     if use_gpu and info.backend == "cupy":
+        cur_chunk = max(1, min(n_e, e_chunk))
         try:
             import cupy as cp
 
             kern_cu = _get_cupy_map_kernel()
             g_t = cp.asarray(t_arr)[None, :]  # (1, n_t)
             pos = 0
-            cur_chunk = e_chunk
             while pos < n_e:
                 end = min(n_e, pos + cur_chunk)
                 m = end - pos
@@ -502,16 +565,45 @@ def evaluate_transmission_map_gpu(
                     tr_total[pos:end] = cp.asnumpy(tt)
                     fom_map[pos:end] = cp.asnumpy(fm)
                     pos = end
-                except cp.cuda.memory.OutOfMemoryError:
-                    cp.get_default_memory_pool().free_all_blocks()
-                    if cur_chunk <= 4:
-                        raise
-                    cur_chunk = max(4, cur_chunk // 2)
-            done_gpu = True
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            done_gpu = False
+                except Exception as exc:
+                    if _is_oom_error(exc):
+                        _free_cupy_pool(cp)
+                        if cur_chunk > 1:
+                            cur_chunk = max(1, cur_chunk // 2)
+                            continue
+                        warnings.warn(
+                            f"CuPy transmission map OOM at chunk=1 ({exc}); falling back to CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        done_gpu = False
+                        break
+                    raise
+            else:
+                done_gpu = True
+        except Exception as exc:
+            if _is_oom_error(exc):
+                try:
+                    import cupy as cp_mod
+
+                    _free_cupy_pool(cp_mod)
+                except Exception:
+                    pass
+                warnings.warn(
+                    f"CuPy transmission map OOM ({exc}); falling back to CPU.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                done_gpu = False
+            elif pref == "cupy":
+                raise
+            else:
+                warnings.warn(
+                    f"CuPy transmission map failed ({exc}); falling back to CPU.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                done_gpu = False
 
     if (
         (not done_gpu)
@@ -520,6 +612,7 @@ def evaluate_transmission_map_gpu(
         and info.platform_index is not None
         and info.device_index is not None
     ):
+        cur_chunk = max(1, min(n_e, e_chunk))
         try:
             import pyopencl as cl
 
@@ -527,44 +620,70 @@ def evaluate_transmission_map_gpu(
             mf = cl.mem_flags
             with dev_lock:
                 d_t = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=t_arr)
-                for pos in range(0, n_e, e_chunk):
-                    end = min(n_e, pos + e_chunk)
+                pos = 0
+                while pos < n_e:
+                    end = min(n_e, pos + cur_chunk)
                     m = end - pos
-                    ts_c = np.empty((m, n_t), dtype=np.float64)
-                    tt_c = np.empty((m, n_t), dtype=np.float64)
-                    fm_c = np.empty((m, n_t), dtype=np.float64)
-                    d_mue = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(mu_eff[pos:end]))
-                    d_emo = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(exp_neg_mo[pos:end]))
-                    d_ts = cl.Buffer(ctx, mf.WRITE_ONLY, ts_c.nbytes)
-                    d_tt = cl.Buffer(ctx, mf.WRITE_ONLY, tt_c.nbytes)
-                    d_fm = cl.Buffer(ctx, mf.WRITE_ONLY, fm_c.nbytes)
-                    tot = m * n_t
-                    block = 128
-                    gsize = ((tot + block - 1) // block) * block
-                    kern(
-                        queue,
-                        (gsize,),
-                        (block,),
-                        d_mue,
-                        d_emo,
-                        d_t,
-                        np.float64(tilt_factor),
-                        np.int32(m),
-                        np.int32(n_t),
-                        d_ts,
-                        d_tt,
-                        d_fm,
-                    )
-                    cl.enqueue_copy(queue, ts_c, d_ts)
-                    cl.enqueue_copy(queue, tt_c, d_tt)
-                    cl.enqueue_copy(queue, fm_c, d_fm).wait()
-                    tr_sample[pos:end] = ts_c
-                    tr_total[pos:end] = tt_c
-                    fom_map[pos:end] = fm_c
-            done_gpu = True
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
+                    try:
+                        ts_c = np.empty((m, n_t), dtype=np.float64)
+                        tt_c = np.empty((m, n_t), dtype=np.float64)
+                        fm_c = np.empty((m, n_t), dtype=np.float64)
+                        d_mue = cl.Buffer(
+                            ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(mu_eff[pos:end])
+                        )
+                        d_emo = cl.Buffer(
+                            ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=np.ascontiguousarray(exp_neg_mo[pos:end])
+                        )
+                        d_ts = cl.Buffer(ctx, mf.WRITE_ONLY, ts_c.nbytes)
+                        d_tt = cl.Buffer(ctx, mf.WRITE_ONLY, tt_c.nbytes)
+                        d_fm = cl.Buffer(ctx, mf.WRITE_ONLY, fm_c.nbytes)
+                        tot = m * n_t
+                        block = 128
+                        gsize = ((tot + block - 1) // block) * block
+                        kern(
+                            queue,
+                            (gsize,),
+                            (block,),
+                            d_mue,
+                            d_emo,
+                            d_t,
+                            np.float64(tilt_factor),
+                            np.int32(m),
+                            np.int32(n_t),
+                            d_ts,
+                            d_tt,
+                            d_fm,
+                        )
+                        cl.enqueue_copy(queue, ts_c, d_ts)
+                        cl.enqueue_copy(queue, tt_c, d_tt)
+                        cl.enqueue_copy(queue, fm_c, d_fm).wait()
+                        tr_sample[pos:end] = ts_c
+                        tr_total[pos:end] = tt_c
+                        fom_map[pos:end] = fm_c
+                        pos = end
+                    except Exception as exc:
+                        if _is_oom_error(exc):
+                            if cur_chunk > 1:
+                                cur_chunk = max(1, cur_chunk // 2)
+                                continue
+                            warnings.warn(
+                                f"OpenCL transmission map OOM at chunk=1 ({exc}); falling back to CPU.",
+                                RuntimeWarning,
+                                stacklevel=2,
+                            )
+                            done_gpu = False
+                            break
+                        raise
+                else:
+                    done_gpu = True
+        except Exception as exc:
+            if pref == "opencl" and not _is_oom_error(exc):
+                raise
+            warnings.warn(
+                f"OpenCL transmission map failed ({exc}); falling back to CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
             done_gpu = False
 
     if not done_gpu:
@@ -611,6 +730,7 @@ def evaluate_composition_thickness_sweep_gpu(
     device: str | None = None,
 ) -> dict[str, Any]:
     """Batched GPU optimal thickness & linear attenuation sweep across ``M`` alloy compositions x ``N_E`` energies."""
+    pref = resolve_device_preference(device)
     if not compositions_w_mass:
         raise ValueError("compositions_w_mass must be non-empty.")
     rhos = np.ascontiguousarray(densities_g_cm3, dtype=np.float64)
@@ -631,31 +751,89 @@ def evaluate_composition_thickness_sweep_gpu(
             W[m, sym_idx[s]] = float(w)
 
     elem_tab = mu_over_rho_elements_grid_cm2_g(all_syms, e_arr, kind=kind, source=source)  # (S, N_E)
-    pref = resolve_device_preference(device)
     info = get_gpu_backend(device, require_fp64=True)
     target_mut = -math.log(target_tr)
+    n_e = e_arr.size
 
-    if info.backend == "cupy" and (M * e_arr.size >= 1024 or pref == "cupy"):
+    if info.backend == "cupy" and (M * n_e >= 1024 or pref == "cupy"):
+        mu_rho_out = np.empty((M, n_e), dtype=np.float64)
+        mu_eff_out = np.empty((M, n_e), dtype=np.float64)
+        opt_t_out = np.empty((M, n_e), dtype=np.float64)
+        bytes_per_m = max(256, (len(all_syms) + 3 * n_e) * 8)
+        m_chunk = estimate_vram_batch_size(bytes_per_m, device=device, min_batch=16, max_batch=32768)
+        cur_chunk = max(1, min(M, m_chunk))
+        done_gpu = False
         try:
             import cupy as cp
 
-            gw = cp.asarray(W)
             gtab = cp.asarray(elem_tab)
-            grho = cp.asarray(rhos)[:, None]
-            mu_rho = gw @ gtab  # (M, N_E)
-            mu_eff = mu_rho * grho * (CM_PER_MM * tilt_factor)
-            opt_t = target_mut / mu_eff
+            pos = 0
+            while pos < M:
+                end = min(M, pos + cur_chunk)
+                try:
+                    gw = cp.asarray(W[pos:end])
+                    grho = cp.asarray(rhos[pos:end])[:, None]
+                    mu_rho = gw @ gtab  # (m, N_E)
+                    mu_eff = mu_rho * grho * (CM_PER_MM * tilt_factor)
+                    opt_t = target_mut / mu_eff
+                    mu_rho_out[pos:end] = cp.asnumpy(mu_rho)
+                    mu_eff_out[pos:end] = cp.asnumpy(mu_eff)
+                    opt_t_out[pos:end] = cp.asnumpy(opt_t)
+                    pos = end
+                except Exception as exc:
+                    if _is_oom_error(exc):
+                        _free_cupy_pool(cp)
+                        if cur_chunk > 1:
+                            cur_chunk = max(1, cur_chunk // 2)
+                            continue
+                        warnings.warn(
+                            f"CuPy composition sweep OOM at chunk=1 ({exc}); falling back to CPU.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        done_gpu = False
+                        break
+                    raise
+            else:
+                done_gpu = True
+        except Exception as exc:
+            if _is_oom_error(exc):
+                try:
+                    import cupy as cp_mod
+
+                    _free_cupy_pool(cp_mod)
+                except Exception:
+                    pass
+                warnings.warn(
+                    f"CuPy composition sweep OOM ({exc}); falling back to CPU.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                done_gpu = False
+            elif pref == "cupy":
+                raise
+            else:
+                warnings.warn(
+                    f"CuPy composition sweep failed ({exc}); falling back to CPU.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                done_gpu = False
+
+        if done_gpu:
             return {
-                "mu_over_rho_cm2_g": cp.asnumpy(mu_rho),
-                "mu_eff_per_mm": cp.asnumpy(mu_eff),
-                "optimal_thickness_mm": cp.asnumpy(opt_t),
+                "mu_over_rho_cm2_g": mu_rho_out,
+                "mu_eff_per_mm": mu_eff_out,
+                "optimal_thickness_mm": opt_t_out,
                 "backend": info.backend,
                 "device_name": info.device_name,
             }
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+    elif pref == "opencl":
+        warnings.warn(
+            "OpenCL kernel not implemented for composition-thickness sweep; falling back to CPU.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     mu_rho_np = W @ elem_tab
     mu_eff_np = mu_rho_np * rhos[:, None] * (CM_PER_MM * tilt_factor)

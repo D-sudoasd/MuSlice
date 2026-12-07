@@ -5,7 +5,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -303,3 +307,338 @@ def test_multithreaded_gpu_opencl_and_cupy_concurrency() -> None:
             results = list(pool.map(_worker, [(i, dev) for i in range(16)]))
         for got, expected in results:
             np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-14)
+
+
+def test_explicit_device_token_validation_and_upfront_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    from muslice.gpu_backend import resolve_device_preference
+
+    for bad in ("", "   ", "tpu", "mps", "vulkan"):
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            resolve_device_preference(bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            get_gpu_backend(bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            with device_context(bad):
+                pass
+        # Must fail BEFORE early-exit size guards (1x1 / tiny arrays)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            evaluate_transmission_map_gpu([80.0], [1.0], mu_per_mm_override=[0.5], device=bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            transmission_map_2d([80.0], [1.0], {"Ti": 1.0}, 4.5, device=bad)
+        with pytest.raises(ValueError, match="Unsupported device preference"):
+            evaluate_composition_thickness_sweep_gpu([{"Ti": 1.0}], [4.5], [80.0], device=bad)
+        if bad.strip():
+            with monkeypatch.context() as m:
+                m.setenv("MUSLICE_DEVICE", bad)
+                with pytest.raises(ValueError, match="Unsupported device preference"):
+                    evaluate_transmission_map_gpu([80.0], [1.0], mu_per_mm_override=[0.5])
+
+
+def test_explicit_backend_propagates_non_oom_errors_and_auto_warns() -> None:
+    from muslice.gpu_backend import GPUBackendInfo
+
+    # 1. Explicit unavailable/failing backend in get_gpu_backend must raise RuntimeError (never silent CPU fallback)
+    with patch("muslice.gpu_backend._probe_cupy", side_effect=RuntimeError("CUDA driver error")):
+        with pytest.raises(RuntimeError, match="CUDA driver error"):
+            get_gpu_backend("cupy")
+        with pytest.raises(RuntimeError, match="CUDA driver error"):
+            evaluate_transmission_map_gpu([80.0], [1.0], mu_per_mm_override=[0.5], device="cupy")
+
+    with patch("muslice.gpu_backend.select_opencl_device", return_value=None):
+        with pytest.raises(RuntimeError, match="OpenCL FP64 backend requested explicitly"):
+            get_gpu_backend("opencl")
+        with pytest.raises(RuntimeError, match="OpenCL FP64 backend requested explicitly"):
+            evaluate_composition_thickness_sweep_gpu([{"Ti": 1.0}], [4.5], [80.0], device="opencl")
+
+    # 2. Non-OOM errors (including TypeError, confirming no _VALIDATION_ERRORS bypass)
+    #    propagate immediately on explicit cupy/opencl, and warn + fall back to CPU on auto.
+    fake_cu = GPUBackendInfo(backend="cupy", device_name="FakeRTX", vram_free_bytes=8 * 1024**3)
+    fake_cl = GPUBackendInfo(
+        backend="opencl",
+        device_name="FakeCL",
+        platform_index=0,
+        device_index=0,
+        vram_free_bytes=8 * 1024**3,
+    )
+    energies = np.linspace(40.0, 100.0, 64)
+    thicknesses = np.linspace(0.1, 2.0, 64)
+    mu_ovr = np.full(energies.size, 0.4, dtype=np.float64)
+    ref_map = evaluate_transmission_map_gpu(energies, thicknesses, mu_per_mm_override=mu_ovr, device="cpu")
+
+    with patch("muslice.gpu_backend.get_gpu_backend", return_value=fake_cu):
+        for exc_type in (RuntimeError, TypeError):
+            with patch(
+                "muslice.gpu_backend._get_cupy_map_kernel",
+                side_effect=exc_type("boom cupy map"),
+            ):
+                with pytest.raises(exc_type, match="boom cupy map"):
+                    evaluate_transmission_map_gpu(
+                        energies, thicknesses, mu_per_mm_override=mu_ovr, device="cupy"
+                    )
+                with pytest.warns(RuntimeWarning, match="boom cupy map"):
+                    fb = evaluate_transmission_map_gpu(
+                        energies, thicknesses, mu_per_mm_override=mu_ovr, device="auto"
+                    )
+                assert fb["backend"] == "cpu"
+                np.testing.assert_allclose(fb["transmission_total"], ref_map["transmission_total"], rtol=1e-13)
+
+        comps = [{"Ti": 0.64, "Nb": 0.24, "Zr": 0.04, "Sn": 0.08}] * 32
+        rhos = [5.5] * 32
+        ref_sw = evaluate_composition_thickness_sweep_gpu(comps, rhos, energies, device="cpu")
+        for exc_type in (RuntimeError, TypeError):
+            fake_cp_sw = SimpleNamespace(asarray=lambda *a, **k: (_ for _ in ()).throw(exc_type("boom cupy sweep")))
+            with patch.dict("sys.modules", {"cupy": fake_cp_sw}):
+                with pytest.raises(exc_type, match="boom cupy sweep"):
+                    evaluate_composition_thickness_sweep_gpu(comps, rhos, energies, device="cupy")
+                with pytest.warns(RuntimeWarning, match="boom cupy sweep"):
+                    fb_sw = evaluate_composition_thickness_sweep_gpu(comps, rhos, energies, device="auto")
+                assert fb_sw["backend"] == "cpu"
+                np.testing.assert_allclose(
+                    fb_sw["optimal_thickness_mm"], ref_sw["optimal_thickness_mm"], rtol=1e-13
+                )
+
+    with patch("muslice.gpu_backend.get_gpu_backend", return_value=fake_cl):
+        for exc_type in (RuntimeError, TypeError):
+            with patch(
+                "muslice.gpu_backend._get_opencl_muslice_kernel",
+                side_effect=exc_type("boom opencl map"),
+            ):
+                with pytest.raises(exc_type, match="boom opencl map"):
+                    evaluate_transmission_map_gpu(
+                        energies, thicknesses, mu_per_mm_override=mu_ovr, device="opencl"
+                    )
+                with pytest.warns(RuntimeWarning, match="boom opencl map"):
+                    fb_cl = evaluate_transmission_map_gpu(
+                        energies, thicknesses, mu_per_mm_override=mu_ovr, device="auto"
+                    )
+                assert fb_cl["backend"] == "cpu"
+                np.testing.assert_allclose(
+                    fb_cl["transmission_total"], ref_map["transmission_total"], rtol=1e-13
+                )
+
+        # Honest backend reporting for composition sweep when opencl is requested (no OpenCL sweep kernel)
+        with pytest.warns(RuntimeWarning, match="OpenCL kernel not implemented"):
+            sw_cl = evaluate_composition_thickness_sweep_gpu(comps, rhos, energies, device="opencl")
+        assert sw_cl["backend"] == "cpu"
+        np.testing.assert_allclose(sw_cl["optimal_thickness_mm"], ref_sw["optimal_thickness_mm"], rtol=1e-13)
+
+
+def test_oom_chunk_halving_and_fallback_at_chunk_one() -> None:
+    energies = np.linspace(30.0, 110.0, 8)
+    thicknesses = np.linspace(0.1, 3.0, 16)
+    mu_ovr = np.linspace(1.2, 0.3, 8)
+    ref_map = evaluate_transmission_map_gpu(energies, thicknesses, mu_per_mm_override=mu_ovr, device="cpu")
+
+    if get_gpu_backend("cupy").backend == "cupy":
+        import cupy as cp
+        from muslice import gpu_backend as gb
+
+        orig_kern = gb._get_cupy_map_kernel()
+        seen_chunks: list[int] = []
+
+        def flaky_cu_kern(g_mue, g_emo, g_t, tilt, ts, tt, fm):
+            seen_chunks.append(int(g_mue.shape[0]))
+            if g_mue.shape[0] > 2:
+                raise cp.cuda.memory.OutOfMemoryError(0, 1)
+            return orig_kern(g_mue, g_emo, g_t, tilt, ts, tt, fm)
+
+        with patch("muslice.gpu_backend.estimate_vram_batch_size", return_value=8):
+            with patch("muslice.gpu_backend._get_cupy_map_kernel", return_value=flaky_cu_kern):
+                res_cu = evaluate_transmission_map_gpu(
+                    energies, thicknesses, mu_per_mm_override=mu_ovr, device="cupy"
+                )
+        assert seen_chunks[0] == 8 and 4 in seen_chunks and 2 in seen_chunks
+        assert res_cu["backend"] == "cupy"
+        np.testing.assert_allclose(res_cu["transmission_total"], ref_map["transmission_total"], rtol=1e-13)
+
+        def always_oom_cu(*_args, **_kwargs):
+            raise cp.cuda.memory.OutOfMemoryError(0, 1)
+
+        with patch("muslice.gpu_backend.estimate_vram_batch_size", return_value=2):
+            with patch("muslice.gpu_backend._get_cupy_map_kernel", return_value=always_oom_cu):
+                with pytest.warns(RuntimeWarning, match="OOM at chunk=1"):
+                    res_fb = evaluate_transmission_map_gpu(
+                        energies[:4], thicknesses, mu_per_mm_override=mu_ovr[:4], device="cupy"
+                    )
+        assert res_fb["backend"] == "cpu"
+        np.testing.assert_allclose(res_fb["transmission_total"], ref_map["transmission_total"][:4], rtol=1e-13)
+
+        # Composition thickness sweep CuPy OOM chunk-halving + chunk=1 fallback
+        comps = [{"Ti": 0.64, "Nb": 0.24, "Zr": 0.04, "Sn": 0.08}] * 8
+        rhos = [5.5] * 8
+        ref_sw = evaluate_composition_thickness_sweep_gpu(comps, rhos, energies, device="cpu")
+        seen_sw_chunks: list[int] = []
+        orig_asarray = cp.asarray
+
+        def flaky_sw_asarray(arr, *args, **kwargs):
+            out = orig_asarray(arr, *args, **kwargs)
+            if isinstance(arr, np.ndarray) and arr.ndim == 2 and arr.shape[1] == 4:
+                seen_sw_chunks.append(int(arr.shape[0]))
+                if arr.shape[0] > 2:
+                    raise cp.cuda.memory.OutOfMemoryError(0, 1)
+            return out
+
+        with patch("muslice.gpu_backend.estimate_vram_batch_size", return_value=8):
+            with patch.object(cp, "asarray", side_effect=flaky_sw_asarray):
+                res_sw = evaluate_composition_thickness_sweep_gpu(comps, rhos, energies, device="cupy")
+        assert seen_sw_chunks[0] == 8 and 4 in seen_sw_chunks and 2 in seen_sw_chunks
+        assert res_sw["backend"] == "cupy"
+        np.testing.assert_allclose(res_sw["optimal_thickness_mm"], ref_sw["optimal_thickness_mm"], rtol=1e-13)
+
+        def always_oom_sw_asarray(arr, *args, **kwargs):
+            if isinstance(arr, np.ndarray) and arr.ndim == 2 and arr.shape[1] == 4:
+                raise cp.cuda.memory.OutOfMemoryError(0, 1)
+            return orig_asarray(arr, *args, **kwargs)
+
+        with patch("muslice.gpu_backend.estimate_vram_batch_size", return_value=2):
+            with patch.object(cp, "asarray", side_effect=always_oom_sw_asarray):
+                with pytest.warns(RuntimeWarning, match="OOM at chunk=1"):
+                    res_sw_fb = evaluate_composition_thickness_sweep_gpu(
+                        comps[:4], rhos[:4], energies, device="cupy"
+                    )
+        assert res_sw_fb["backend"] == "cpu"
+        np.testing.assert_allclose(
+            res_sw_fb["optimal_thickness_mm"], ref_sw["optimal_thickness_mm"][:4], rtol=1e-13
+        )
+
+    if get_gpu_backend("opencl").backend == "opencl":
+        import pyopencl as cl
+        from muslice import gpu_backend as gb
+
+        info_cl = get_gpu_backend("opencl")
+        assert info_cl.platform_index is not None and info_cl.device_index is not None
+        ctx, queue, orig_kern, dev_lock = gb._get_opencl_muslice_kernel(info_cl.platform_index, info_cl.device_index)
+        seen_cl_chunks: list[int] = []
+
+        def flaky_cl_kern(q, gsize, lsize, d_mue, d_emo, d_t, tilt, m_val, nt_val, d_ts, d_tt, d_fm):
+            m_int = int(m_val)
+            seen_cl_chunks.append(m_int)
+            if m_int > 2:
+                raise cl.MemoryError("mem_object_allocation_failure")
+            return orig_kern(q, gsize, lsize, d_mue, d_emo, d_t, tilt, m_val, nt_val, d_ts, d_tt, d_fm)
+
+        with patch("muslice.gpu_backend.estimate_vram_batch_size", return_value=8):
+            with patch(
+                "muslice.gpu_backend._get_opencl_muslice_kernel",
+                return_value=(ctx, queue, flaky_cl_kern, dev_lock),
+            ):
+                res_cl = evaluate_transmission_map_gpu(
+                    energies, thicknesses, mu_per_mm_override=mu_ovr, device="opencl"
+                )
+        assert seen_cl_chunks[0] == 8 and 4 in seen_cl_chunks and 2 in seen_cl_chunks
+        assert res_cl["backend"] == "opencl"
+        np.testing.assert_allclose(res_cl["transmission_total"], ref_map["transmission_total"], rtol=1e-13)
+
+        def always_oom_cl(*_args, **_kwargs):
+            raise cl.MemoryError("out_of_resources")
+
+        with patch("muslice.gpu_backend.estimate_vram_batch_size", return_value=2):
+            with patch(
+                "muslice.gpu_backend._get_opencl_muslice_kernel",
+                return_value=(ctx, queue, always_oom_cl, dev_lock),
+            ):
+                with pytest.warns(RuntimeWarning, match="OOM at chunk=1"):
+                    res_cl_fb = evaluate_transmission_map_gpu(
+                        energies[:4], thicknesses, mu_per_mm_override=mu_ovr[:4], device="opencl"
+                    )
+        assert res_cl_fb["backend"] == "cpu"
+        np.testing.assert_allclose(
+            res_cl_fb["transmission_total"], ref_map["transmission_total"][:4], rtol=1e-13
+        )
+
+
+def test_zero_gpu_dlls_loaded_in_cpu_and_synrad_gpu_zero_modes() -> None:
+    repo_root = os.path.dirname(os.path.dirname(__file__))
+    probe_code = """
+import ctypes
+import json
+import sys
+import numpy as np
+from muslice import (
+    device_context,
+    evaluate_composition_thickness_sweep_gpu,
+    evaluate_transmission_map_gpu,
+    get_gpu_backend,
+)
+from muslice.app import main, transmission_map_2d
+
+def loaded_gpu_dlls():
+    dlls = []
+    if sys.platform == "win32":
+        from ctypes import wintypes
+        psapi = ctypes.WinDLL("psapi")
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.EnumProcessModulesEx.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.HMODULE),
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.DWORD,
+        ]
+        psapi.EnumProcessModulesEx.restype = wintypes.BOOL
+        psapi.GetModuleFileNameExW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HMODULE,
+            wintypes.LPWSTR,
+            wintypes.DWORD,
+        ]
+        psapi.GetModuleFileNameExW.restype = wintypes.DWORD
+        proc = k32.GetCurrentProcess()
+        arr_t = wintypes.HMODULE * 2048
+        mods = arr_t()
+        needed = wintypes.DWORD()
+        ok = psapi.EnumProcessModulesEx(proc, mods, ctypes.sizeof(mods), ctypes.byref(needed), 0x03)
+        assert ok, "EnumProcessModulesEx failed"
+        count = min(2048, needed.value // ctypes.sizeof(wintypes.HMODULE))
+        assert count > 5, f"Unexpectedly few loaded modules: {count}"
+        buf = ctypes.create_unicode_buffer(512)
+        for idx in range(count):
+            if psapi.GetModuleFileNameExW(proc, mods[idx], buf, 512):
+                name = buf.value.lower()
+                if any(tok in name for tok in ("nvcuda", "cudart", "nvrtc", "cublas", "curand", "cusolver", "cufft", "opencl")):
+                    dlls.append(buf.value)
+    return dlls
+
+with device_context("cpu"):
+    info = get_gpu_backend()
+    energies = np.linspace(30.0, 100.0, 64)
+    thicknesses = np.linspace(0.1, 2.0, 64)
+    res_map = evaluate_transmission_map_gpu(energies, thicknesses, mu_per_mm_override=np.full(64, 0.5), device="cpu")
+    res_e2e = transmission_map_2d(energies, thicknesses, {"Ti": 0.64, "Nb": 0.24, "Zr": 0.04, "Sn": 0.08}, 5.5, device="cpu")
+    res_sw = evaluate_composition_thickness_sweep_gpu([{"Ti": 1.0}] * 32, [4.5] * 32, energies, device="cpu")
+    assert main(["--no-gpu", "--check-backend"]) == 0
+
+out = {
+    "backend": info.backend,
+    "map_backend": res_map["backend"],
+    "e2e_backend": res_e2e["backend"],
+    "sw_backend": res_sw["backend"],
+    "cupy_imported": "cupy" in sys.modules,
+    "pyopencl_imported": "pyopencl" in sys.modules,
+    "gpu_dlls": loaded_gpu_dlls(),
+}
+print(json.dumps(out))
+"""
+    for extra_env in ({}, {"SYNRAD_GPU": "0"}):
+        env = os.environ.copy()
+        env.pop("MUSLICE_DEVICE", None)
+        env.pop("SYNRAD_GPU", None)
+        env["PYTHONPATH"] = os.path.join(repo_root, "src")
+        env.update(extra_env)
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert payload["backend"] == "cpu"
+        assert payload["map_backend"] == "cpu"
+        assert payload["e2e_backend"] == "cpu"
+        assert payload["sw_backend"] == "cpu"
+        assert payload["cupy_imported"] is False
+        assert payload["pyopencl_imported"] is False
+        assert payload["gpu_dlls"] == []
